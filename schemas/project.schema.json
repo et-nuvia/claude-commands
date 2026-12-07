@@ -1312,11 +1312,13 @@
               "character_set": {
                 "type": "string",
                 "minLength": 1,
+                "pattern": "^[A-Za-z0-9_]+$",
                 "description": "Character set the column must have (e.g., ascii)"
               },
               "collation": {
                 "type": "string",
                 "minLength": 1,
+                "pattern": "^[A-Za-z0-9_]+$",
                 "description": "Collation the column must have (e.g., ascii_bin)"
               },
               "reason": {
@@ -1480,6 +1482,50 @@
           "type": "boolean",
           "default": true,
           "description": "Run a host-wide `docker image prune -af` on the target during each deploy (default: true). Set false when the host is SHARED with another, separately-deployed app: a host-wide prune deletes that app's unattached images, including its rollback images. With false, the deploy removes only this project's own superseded images (its compose-built repositories, excluding images in use, the deployed tag, the :<env> tag and any *-previous-N rotation tag)."
+        },
+        "host_cron_jobs": {
+          "type": "array",
+          "description": "Scheduled jobs the deploy installs on the target HOST itself (outside the containers), run as root. The pipeline ships each script to <deploy path>/host-cron-jobs/<name>.sh and installs the schedule with the host's scheduler: a systemd timer when PID 1 is systemd, else /etc/cron.d/<name> when a cron daemon runs, else the deploy fails. Installed in deploy phase 2 on the host being deployed (each blue/green color on its own deploy), only when the script, schedule, args or scheduler changed. Jobs removed from this list are uninstalled on the next deploy; to remove every job keep the key as an empty list for one deploy per host (deleting the key leaves installed jobs in place). Scripts must be idempotent and must NOT install a scheduler themselves.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "script", "schedule"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^(?![\\s\\S]*[\\r\\n])[a-z0-9][a-z0-9-]*$",
+                "maxLength": 64,
+                "description": "Unique job name; is the syslog identifier (journalctl -t <name>) and names the shipped script; the host-global systemd units, /etc/cron.d file and /run lock are namespaced as hcj-<project name>-<name>."
+              },
+              "script": {
+                "type": "string",
+                "pattern": "^(?![\\s\\S]*[\\r\\n])(?!/)(?!(.*/)?\\.\\.(/|$))[A-Za-z0-9._/-]+$",
+                "description": "Repo-relative path of the script to ship (no leading '/', no '..' segments). Run with /bin/bash under flock -n, so overlapping runs are skipped."
+              },
+              "args": {
+                "type": "array",
+                "default": [],
+                "description": "Arguments passed to the script on every run (default: none).",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "schedule": {
+                "type": "string",
+                "description": "Standard 5-field cron expression (minute hour day-of-month month day-of-week) with *, numbers, names, lists a,b, ranges a-b and steps */n or a-b/n; or @hourly, @daily, @weekly, @monthly, @yearly. @reboot is not supported, and restricting BOTH day-of-month and day-of-week is rejected (cron ORs them, systemd ANDs them)."
+              },
+              "run_on_deploy": {
+                "type": "boolean",
+                "default": false,
+                "description": "Also run the job once, synchronously, right after it is installed or updated; a non-zero exit fails the deploy."
+              },
+              "active_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "Blue/green only: run the job only on the active color. Each run first fetches https://<roving_domain><version_path> and runs the script only when the response's `color` equals the host's DEPLOYMENT_COLOR; on any error (unreachable, no color, mismatch) the run is skipped, never run twice. Works in both DNS and ALB mode. Leave false for jobs every host needs (e.g. a memory guard)."
+              }
+            }
+          }
         },
         "extra_paths": {
           "type": "array",
@@ -1681,7 +1727,7 @@
     },
     "deploymentEnvironment": {
       "type": "object",
-      "description": "Per-environment deployment configuration. Blue/green is DETECTED from this object, never declared: defining both `blue` and `green` instance objects means two separate hosts (AWS model, DNS cutover is manual); a `gcp` block with both deploy_command and cutover_command means two stacks on one VM (GCP model, router cutover). Defining only one color, or only one of the two gcp commands, is an audit finding",
+      "description": "Per-environment deployment configuration. Blue/green is DETECTED from this object, never declared: defining both `blue` and `green` instance objects means two separate hosts (AWS model, manual cutover); a `gcp` block with both deploy_command and cutover_command means two stacks on one VM (GCP model, router cutover). Defining only one color, or only one of the two gcp commands, is an audit finding. For the AWS model, the traffic mode is also DETECTED: both colors with `public_ip` = DNS mode (roving_domain is a Cloudflare record moved between the colors' Elastic IPs); neither color with `public_ip` = ALB mode (roving_domain is a host rule on the shared ALB that forwards to the colors' target groups by weight; the hosts have no Elastic IPs). Exactly one color with `public_ip` is invalid",
       "additionalProperties": false,
       "properties": {
         "method": {
@@ -1751,7 +1797,7 @@
         },
         "roving_domain": {
           "type": "string",
-          "description": "Floating domain that points to the active instance in blue-green deployments"
+          "description": "Floating domain that points to the active instance in blue-green deployments. DNS mode: a Cloudflare record moved to the active color's Elastic IP at cutover. ALB mode (no `public_ip` on either color): a CNAME to the shared ALB, set once; the ALB host rule for this name forwards to the colors' target groups by weight, and the pipeline finds that rule by this name"
         },
         "private_ip": {
           "type": "string",
@@ -1827,7 +1873,35 @@
           "$ref": "#/$defs/blueGreenInstance",
           "description": "Green instance configuration for blue-green deployments"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["blue", "green"],
+            "properties": {
+              "blue": { "required": ["public_ip"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "green": { "required": ["public_ip"] }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["blue", "green"],
+            "properties": {
+              "green": { "required": ["public_ip"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "blue": { "required": ["public_ip"] }
+            }
+          }
+        }
+      ]
     },
     "blueGreenInstance": {
       "type": "object",
@@ -1848,11 +1922,11 @@
         },
         "public_ip": {
           "type": "string",
-          "description": "Public IP address for external access"
+          "description": "This color's Elastic IP. Selects the traffic mode: set on BOTH colors = DNS mode (the pipeline finds the active color by matching roving_domain's DNS answer to this IP); omitted on BOTH = ALB mode (the hosts have auto-assigned public IPs, and the active color is read from the ALB listener weights); set on only one color is invalid"
         },
         "domain": {
           "type": "string",
-          "description": "Direct domain for this specific instance"
+          "description": "Direct domain for this specific instance. In ALB mode, a CNAME to the shared ALB whose host rule forwards only to this color's target group (used for pre-cutover smoke tests)"
         },
         "url": {
           "type": "string",
